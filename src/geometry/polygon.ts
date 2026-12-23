@@ -191,6 +191,14 @@ export function difference(a: MultiPoly, holes: Pt[][]): MultiPoly {
   return polygonClipping.difference(a as any, ...h.map((p) => [p] as any)) as unknown as MultiPoly;
 }
 
+/** Area of the overlap of two simple polygons. */
+export function intersectionArea(a: Pt[], b: Pt[]): number {
+  if (a.length < 3 || b.length < 3) return 0;
+  try {
+    return multiPolyArea(polygonClipping.intersection([a] as any, [b] as any) as unknown as MultiPoly);
+  } catch { return 0; }
+}
+
 export function multiPolyArea(mp: MultiPoly): number {
   let s = 0;
   for (const poly of mp) {

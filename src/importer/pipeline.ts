@@ -71,7 +71,11 @@ export function collectItems(root: THREE.Object3D): ScanItem[] {
   const items: ScanItem[] = [];
   const v = new THREE.Vector3();
   const visit = (o: THREE.Object3D) => {
-    const cls = o === root ? 'group' : classifyNode(o.name);
+    // A node holding other (non-mesh) nodes is a container whatever its name:
+    // Polycam wraps the whole scan in "Floor_1" → Walls/Openings/Floors/… groups.
+    // (A multi-primitive node only holds meshes, so it stays one item.)
+    const container = o !== root && !(o as THREE.Mesh).isMesh && o.children.some((c) => !(c as THREE.Mesh).isMesh && classifyNode(c.name) !== 'ignore');
+    const cls = o === root || container ? 'group' : classifyNode(o.name);
     if (cls === 'group' || cls === 'ignore') {
       for (const c of o.children) visit(c);
       return;

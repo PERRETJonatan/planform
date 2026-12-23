@@ -7,7 +7,7 @@ import { addWall, emptyDoc, pruneNodes, splitWall, uid, wallEnds } from '../mode
 import { attachOpening, roomTypeFromName } from '../model/legacy';
 import { detectRooms, areaSummary, roomAt } from '../geometry/rooms';
 import { slabTopOutline } from '../geometry/boundary';
-import { interiorPoint, minAreaRect, pointInPolygon, polygonArea, simplify } from '../geometry/polygon';
+import { intersectionArea, minAreaRect, pointInPolygon, polygonArea, simplify } from '../geometry/polygon';
 import { dist, lineLineIntersection, projectToSegment } from '../geometry/segment';
 import { parseScanName, resolveLibraryId, type RoomPlanCategory } from '../library/match';
 import { getItem } from '../library/catalog';
@@ -86,9 +86,8 @@ export function extractPlan(items: ScanItem[], fileName: string, generator?: str
   segs = connectEnds(segs);
   for (const s of segs) addWall(d, round2(s.a), round2(s.b), { thickness: s.t, height: s.h, sourceScanNode: s.name });
   splitAtTouchingNodes(d);
+  dropStubs(d);
   pruneNodes(d);
-  const dangling = d.nodes.filter((n) => d.walls.filter((w) => w.a === n.id || w.b === n.id).length === 1).length;
-  if (dangling > 0 && d.walls.length > 2) warnings.push(`${dangling} wall end${dangling > 1 ? 's are' : ' is'} not connected to another wall; check for gaps in the outline.`);
 
   // ---- openings ----
   let lostOpenings = 0;
@@ -118,12 +117,24 @@ export function extractPlan(items: ScanItem[], fileName: string, generator?: str
     return { name: f.cls === 'floor' ? floorRoomName(f.name) : '', poly, node: f.name };
   });
 
+  // ---- close doorways the scanner left open, along the scanned floor outlines ----
+  const bridged = closeFloorGaps(d, namedFloors.map((f) => f.poly));
+  if (bridged) warnings.push(`${bridged} open passage${bridged > 1 ? 's were' : ' was'} added where a scanned floor ends with no wall (doorways without a door). Check ${bridged > 1 ? 'them' : 'it'} on the plan.`);
+
+  const dangling = d.nodes.filter((n) => d.walls.filter((w) => w.a === n.id || w.b === n.id).length === 1).length;
+  if (dangling > 0 && d.walls.length > 2) warnings.push(`${dangling} wall end${dangling > 1 ? 's are' : ' is'} not connected to another wall; check for gaps in the outline.`);
+
   // ---- rooms ----
   const faces = detectRooms(d);
   if (faces.length) {
     for (const f of faces) {
-      const ip = interiorPoint(f.interior);
-      const fl = namedFloors.find((x) => x.name && pointInPolygon(ip, x.poly));
+      // the scanned floor that overlaps this room most names it; real names beat "Other"
+      let fl: (typeof namedFloors)[number] | undefined, best = 0;
+      for (const x of namedFloors) {
+        if (!x.name) continue;
+        const score = intersectionArea(f.interior, x.poly) * (GENERIC.test(x.name) ? 0.5 : 1);
+        if (score > best) { best = score; fl = x; }
+      }
       d.rooms.push(mkRoom(f.interior, fl?.name ?? '', fl?.node));
     }
   } else if (namedFloors.length) {
@@ -186,14 +197,34 @@ export function extractPlan(items: ScanItem[], fileName: string, generator?: str
   const unknown = placed.filter((p) => !p.cat).length;
   if (unknown) warnings.push(`${unknown} scanned object${unknown > 1 ? 's' : ''} had no known category and became plain boxes.`);
 
+  // ---- doors/openings into each room ----
+  const doorsInto = new Map<string, number>();
+  for (const o of d.openings) {
+    if (o.kind === 'window') continue;
+    const w = d.walls.find((x) => x.id === o.wallId);
+    const e = w && wallEnds(d, w);
+    if (!w || !e) continue;
+    const L = dist(e[0], e[1]);
+    const dir: Pt = [(e[1][0] - e[0][0]) / L, (e[1][1] - e[0][1]) / L];
+    const n: Pt = [-dir[1], dir[0]];
+    const c: Pt = [e[0][0] + dir[0] * o.offset, e[0][1] + dir[1] * o.offset];
+    const k = w.thickness / 2 + 0.15;
+    const hit = new Set<string>();
+    for (const sgn of [1, -1]) {
+      const r = roomAt(d.rooms, [c[0] + n[0] * k * sgn, c[1] + n[1] * k * sgn]);
+      if (r) hit.add(r.id);
+    }
+    for (const id of hit) doorsInto.set(id, (doorsInto.get(id) ?? 0) + 1);
+  }
+
   // ---- room types: from floor names, else suggestions from contents ----
   const reportRooms: ImportReport['rooms'] = [];
   let unnamedN = 0;
   for (const r of d.rooms) {
     const area = polygonArea(r.poly);
     const inside = placed.filter((p) => pointInPolygon([p.f.position.x, p.f.position.z], r.poly)).map((p) => p.cat);
-    const sug = suggestType(inside, area);
-    const generic = !r.name || /^(other|room|unknown|unidentified)\b/i.test(r.name);
+    const sug = suggestType(inside, area, doorsInto.get(r.id) ?? 0);
+    const generic = !r.name || GENERIC.test(r.name);
     if (!generic) {
       r.type = roomTypeFromName(r.name);
       if (r.type === 'other' && sug) r.type = sug.type;
@@ -207,23 +238,7 @@ export function extractPlan(items: ScanItem[], fileName: string, generator?: str
 
   // ---- warnings: rooms without a way in ----
   if (d.rooms.length > 1) {
-    const reached = new Set<string>();
-    for (const o of d.openings) {
-      if (o.kind === 'window') continue;
-      const w = d.walls.find((x) => x.id === o.wallId);
-      const e = w && wallEnds(d, w);
-      if (!w || !e) continue;
-      const L = dist(e[0], e[1]);
-      const dir: Pt = [(e[1][0] - e[0][0]) / L, (e[1][1] - e[0][1]) / L];
-      const n: Pt = [-dir[1], dir[0]];
-      const c: Pt = [e[0][0] + dir[0] * o.offset, e[0][1] + dir[1] * o.offset];
-      for (const sgn of [1, -1]) {
-        const k = w.thickness / 2 + 0.15;
-        const r = roomAt(d.rooms, [c[0] + n[0] * k * sgn, c[1] + n[1] * k * sgn]);
-        if (r) reached.add(r.id);
-      }
-    }
-    for (const r of d.rooms) if (!reached.has(r.id) && polygonArea(r.poly) >= 0.5) warnings.push(`No door found into ${r.name}.`);
+    for (const r of d.rooms) if (!doorsInto.get(r.id) && polygonArea(r.poly) >= 0.5) warnings.push(`No door found into ${r.name}.`);
   }
   if (!d.walls.length) warnings.push('No walls were found in this scan.');
 
@@ -241,6 +256,87 @@ export function extractPlan(items: ScanItem[], fileName: string, generator?: str
   return { doc: d, report };
 }
 
+const GENERIC = /^(other|room|unknown|unidentified)\b/i;
+
+/** Remove tiny dangling wall stubs (< 5 cm) left where scanned boxes overlap. */
+function dropStubs(d: PlanDoc) {
+  for (let guard = 0; guard < 50; guard++) {
+    const deg = new Map<string, number>();
+    for (const w of d.walls) for (const k of [w.a, w.b]) deg.set(k, (deg.get(k) ?? 0) + 1);
+    const stub = d.walls.find((w) => {
+      const e = wallEnds(d, w);
+      return e && dist(e[0], e[1]) < 0.05 && (deg.get(w.a) === 1 || deg.get(w.b) === 1);
+    });
+    if (!stub) return;
+    d.walls = d.walls.filter((w) => w !== stub);
+    d.openings = d.openings.filter((o) => o.wallId !== stub.id);
+  }
+}
+
+/**
+ * Scanners often leave doorways without a door object: the wall graph then has
+ * a gap and two rooms merge. Each scanned floor's edge that is not covered by a
+ * wall, runs between two walls and is doorway-sized gets a wall carrying a
+ * full-height opening, so the rooms close and the passage shows on the plan.
+ */
+function closeFloorGaps(d: PlanDoc, floors: Pt[][]): number {
+  let added = 0;
+  const nearWall = (x: Pt, extra: number) =>
+    d.walls.some((w) => {
+      const e = wallEnds(d, w);
+      return !!e && projectToSegment(x, e[0], e[1]).dist < w.thickness / 2 + extra;
+    });
+  /** The wall point (preferably a node) an open edge end should attach to. */
+  const anchor = (x: Pt): { p: Pt; t: number; h: number } | null => {
+    let bestNode: { p: Pt; d: number } | null = null;
+    for (const n of d.nodes) {
+      const dd = Math.hypot(n.x - x[0], n.z - x[1]);
+      if (dd < 0.25 && (!bestNode || dd < bestNode.d)) bestNode = { p: [n.x, n.z], d: dd };
+    }
+    let bestWall: { p: Pt; d: number; t: number; h: number } | null = null;
+    for (const w of d.walls) {
+      const e = wallEnds(d, w);
+      if (!e) continue;
+      const pr = projectToSegment(x, e[0], e[1]);
+      if (pr.dist < 0.3 && (!bestWall || pr.dist < bestWall.d)) bestWall = { p: pr.point, d: pr.dist, t: w.thickness, h: w.height };
+    }
+    if (!bestWall) return null;
+    return { p: bestNode ? bestNode.p : bestWall.p, t: bestWall.t, h: bestWall.h };
+  };
+  for (const poly of floors) {
+    const n = poly.length;
+    for (let i = 0; i < n; i++) {
+      const p = poly[i], q = poly[(i + 1) % n];
+      const L = dist(p, q);
+      if (L < 0.3) continue;
+      const at = (s: number): Pt => [p[0] + ((q[0] - p[0]) * s) / L, p[1] + ((q[1] - p[1]) * s) / L];
+      const steps = Math.ceil(L / 0.04);
+      let start = -1;
+      const gaps: [number, number][] = [];
+      for (let k = 0; k <= steps; k++) {
+        const s = (k * L) / steps;
+        const covered = nearWall(at(s), 0.06);
+        if (!covered && start < 0) start = s;
+        if ((covered || k === steps) && start >= 0) { gaps.push([start, s]); start = -1; }
+      }
+      for (const [s0, s1] of gaps) {
+        if (s1 - s0 < 0.3 || s1 - s0 > 3.5) continue;
+        const A = anchor(at(s0)), B = anchor(at(s1));
+        if (!A || !B || dist(A.p, B.p) < 0.3) continue;
+        const h = Math.min(A.h, B.h);
+        const id = addWall(d, A.p, B.p, { thickness: Math.min(A.t, B.t), height: h });
+        if (!id) continue;
+        const w = d.walls.find((x) => x.id === id)!;
+        const e = wallEnds(d, w)!;
+        const len = dist(e[0], e[1]);
+        d.openings.push({ id: uid('o'), wallId: id, kind: 'opening', offset: r3(len / 2), width: r3(len), bottom: 0, top: r3(h), hinge: 'start', swing: 'left' });
+        added++;
+      }
+    }
+  }
+  return added;
+}
+
 function mkRoom(poly: Pt[], name: string, node?: string): Room {
   const r: Room = { id: uid('r'), name, type: 'other', poly: poly.map(round2) };
   if (node) r.sourceScanNode = node;
@@ -250,7 +346,7 @@ function mkRoom(poly: Pt[], name: string, node?: string): Room {
 const round2 = (p: Pt): Pt => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000];
 const normAngle = (a: number) => { let x = a % (2 * Math.PI); if (x > Math.PI) x -= 2 * Math.PI; if (x <= -Math.PI) x += 2 * Math.PI; return x; };
 
-export function suggestType(cats: (RoomPlanCategory | null)[], area: number): { type: RoomType; reason: string } | null {
+export function suggestType(cats: (RoomPlanCategory | null)[], area: number, doors = 0): { type: RoomType; reason: string } | null {
   const has = (c: RoomPlanCategory) => cats.includes(c);
   if (has('bathtub')) return { type: 'bathroom', reason: 'contains a bathtub' };
   if (has('toilet')) return area < 2.5 && !has('sink') ? { type: 'wc', reason: 'small room with a toilet' } : { type: 'bathroom', reason: 'contains a toilet' };
@@ -260,6 +356,7 @@ export function suggestType(cats: (RoomPlanCategory | null)[], area: number): { 
   if (has('washerDryer')) return { type: 'laundry', reason: 'contains a washer' };
   if (has('table') && cats.filter((c) => c === 'chair').length >= 3) return { type: 'dining', reason: 'table with chairs' };
   if (has('table') && has('chair')) return { type: 'office', reason: 'desk and chair' };
+  if (doors >= 3 && cats.filter((c) => c !== 'storage').length === 0) return { type: 'hallway', reason: `${doors} doors and no furniture` };
   if (area < 3 && cats.length === 0) return { type: 'closet', reason: 'small and empty' };
   if (has('storage') && area < 4) return { type: 'storage', reason: 'small room with storage' };
   return null;

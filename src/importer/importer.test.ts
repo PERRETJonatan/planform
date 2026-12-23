@@ -7,8 +7,8 @@ import { classifyNode } from './rules';
 import { loadPlan } from '../model/schema';
 import { zipSync } from 'fflate';
 
-async function glb(): Promise<ArrayBuffer> {
-  const res = await new GLTFExporter().parseAsync(syntheticScanScene(), { binary: true });
+async function glb(opts: Parameters<typeof syntheticScanScene>[0] = {}): Promise<ArrayBuffer> {
+  const res = await new GLTFExporter().parseAsync(syntheticScanScene(opts), { binary: true });
   return res as ArrayBuffer;
 }
 
@@ -68,6 +68,19 @@ describe('scan import', () => {
     expect(report.warnings.filter((w) => w.startsWith('No door'))).toEqual([]);
     expect(doc.scan?.walls.length).toBe(6);
     expect(doc.meta.sourceFile).toBe('flat.glb');
+  });
+
+  it('looks inside Polycam\'s "Floor_1" container and closes doorways left without a door', async () => {
+    const { doc, report } = await importScanBuffer(await glb({ polycam: true, openDoorway: true }), 'polycam.glb');
+    expect(doc.rooms.length).toBe(2);
+    expect(doc.rooms.map((r) => r.type).sort()).toEqual(['bathroom', 'bedroom']);
+    const passage = doc.openings.filter((o) => o.kind === 'opening');
+    expect(passage.length).toBe(1);
+    expect(passage[0].width).toBeCloseTo(1.0, 1);
+    expect(report.doors).toBe(1);
+    expect(report.furniture.reduce((s, f) => s + f.count, 0)).toBe(4); // the unknown object is ignored
+    expect(report.warnings.some((w) => w.includes('open passage'))).toBe(true);
+    expect(report.warnings.filter((w) => w.startsWith('No door'))).toEqual([]);
   });
 
   it('reads Polycam zips', async () => {
